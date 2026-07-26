@@ -14,9 +14,9 @@ import {
   SETTINGS_DISCONNECT_CHANNEL,
   SETTINGS_FORCE_WORK_CHANNEL,
   SETTINGS_READ_STATUS_CHANNEL,
-  SETTINGS_RESET_PROGRESS_CHANNEL,
   SETTINGS_SAVE_CHANNEL,
 } from '../ipc-channels';
+import { USAGE_SOURCE_IDS, type UsageSourceId } from '../usage/sources';
 import type { UsageSourcesSnapshot } from '../usage/tracker';
 import { REVENUECAT_KEY_ACCOUNT, REVENUECAT_PROJECT_ACCOUNT, STRIPE_KEY_ACCOUNT } from './mrr-config';
 import { deleteSecret, setSecret } from './secrets';
@@ -28,28 +28,34 @@ import {
   validateSaveInput,
 } from './settings-validate';
 
+import type { Stage } from '../xp/curve';
+
+export interface XpStatusPayload {
+  readonly xp: number;
+  readonly level: number;
+  readonly stage: Stage;
+  readonly currentLevelXp: number;
+  readonly nextLevelXp: number;
+  readonly lastSeenByModel: Record<string, number>;
+}
+
 export interface SettingsWindowDeps {
   readonly stateDir: string;
   readonly keychainService: string;
   readonly getSettings: () => SettingsState;
+  readonly getXpState: () => XpStatusPayload;
   readonly onSettingsChanged: (next: SettingsState) => void;
-  // Wipes pet XP to level 1 / baby and replays hatch — growth keys/mode untouched.
-  readonly onProgressReset: () => Promise<void>;
-  // Manually starts the beaver's "sit and type" working animation now.
   readonly onForceWork: () => void;
-  // Re-scan logs + return per-source status (enabled is opt-in; tokens only when enabled).
   readonly getUsageSources: () => UsageSourcesSnapshot;
-  readonly onUsageEnabledChanged: (next: { claudeEnabled: boolean; codexEnabled: boolean }) => void;
+  readonly onUsageEnabledChanged: (next: SettingsState) => void;
 }
 
 let settingsWindow: BrowserWindow | null = null;
 let handlersRegistered = false;
 
-// Measured on Windows 2026-07-17 via CDP (scripts/cdp-screenshot.mjs --measure,
-// worst case: #claudeStatus/#codexStatus, both token lines and #status filled):
-// documentElement.scrollHeight = 705 CSS-px -> +8 px buffer for DPI rounding and
-// Windows font metrics = 713. With useContentSize the height is the content
-// size, so the measured value maps 1:1 onto the option.
+// Baseline content height for the settings window. It is capped below against
+// the current work area, so adding usage-source rows degrades to scrolling on
+// small/high-DPI screens instead of clipping content.
 const SETTINGS_WINDOW_CONTENT_HEIGHT = 713;
 // useContentSize height covers only the content; workAreaSize is the total
 // usable screen, so reserve room for the OS title bar (~31 px on Windows)
@@ -77,29 +83,49 @@ export interface SettingsHandlers {
   readStatus(event: IpcMainInvokeEvent): unknown;
   save(event: IpcMainInvokeEvent, payload: unknown): Promise<unknown>;
   disconnect(event: IpcMainInvokeEvent, payload: unknown): Promise<unknown>;
-  resetProgress(event: IpcMainInvokeEvent): Promise<unknown>;
   connectUsage(event: IpcMainInvokeEvent, payload: unknown): Promise<unknown>;
   forceWork(event: IpcMainInvokeEvent): unknown;
 }
 
 function usagePayload(usage: UsageSourcesSnapshot) {
+  return Object.fromEntries(
+    USAGE_SOURCE_IDS.map((source) => {
+      const snapshot = usage[source];
+      return [
+        source,
+        {
+          enabled: snapshot?.enabled ?? false,
+          connected: snapshot?.connected ?? false,
+          logsFound: snapshot?.logsFound ?? false,
+          lifetimeTokens: snapshot?.lifetimeTokens ?? 0,
+          todayTokens: snapshot?.todayTokens ?? 0,
+        },
+      ];
+    }),
+  );
+}
+
+function preserveOptionalUsageFlags(current: SettingsState): Partial<SettingsState> {
   return {
-    claude: {
-      enabled: usage.claude.enabled,
-      connected: usage.claude.connected,
-      logsFound: usage.claude.logsFound,
-      lifetimeTokens: usage.claude.lifetimeTokens,
-      todayTokens: usage.claude.todayTokens,
-    },
-    codex: {
-      enabled: usage.codex.enabled,
-      connected: usage.codex.connected,
-      logsFound: usage.codex.logsFound,
-      lifetimeTokens: usage.codex.lifetimeTokens,
-      todayTokens: usage.codex.todayTokens,
-    },
+    ...(current.piEnabled === undefined ? {} : { piEnabled: current.piEnabled }),
+    ...(current.kimiEnabled === undefined ? {} : { kimiEnabled: current.kimiEnabled }),
+    ...(current.opencodeEnabled === undefined ? {} : { opencodeEnabled: current.opencodeEnabled }),
   };
 }
+
+function setUsageEnabled(current: SettingsState, target: UsageSourceId, enabled: boolean): SettingsState {
+  return {
+    ...current,
+    claudeEnabled: target === 'claude' ? enabled : current.claudeEnabled,
+    codexEnabled: target === 'codex' ? enabled : current.codexEnabled,
+    ...(target === 'pi' || current.piEnabled !== undefined ? { piEnabled: target === 'pi' ? enabled : current.piEnabled ?? false } : {}),
+    ...(target === 'kimi' || current.kimiEnabled !== undefined ? { kimiEnabled: target === 'kimi' ? enabled : current.kimiEnabled ?? false } : {}),
+    ...(target === 'opencode' || current.opencodeEnabled !== undefined
+      ? { opencodeEnabled: target === 'opencode' ? enabled : current.opencodeEnabled ?? false }
+      : {}),
+  };
+}
+
 
 // Handler bodies are Electron-free (validate + keychain + settings store +
 // deps only); the sender-frame check comes in as a predicate so tests can
@@ -112,10 +138,12 @@ export function createSettingsHandlers(
     readStatus(event) {
       if (!isAuthorized(event)) return { error: 'unauthorized' };
       const s = deps.getSettings();
+      const xp = deps.getXpState();
       return {
         stripeConnected: s.stripeConnected,
         revenuecatConnected: s.revenuecatConnected,
         mode: s.mode,
+        xp,
         ...usagePayload(deps.getUsageSources()),
       };
     },
@@ -150,6 +178,7 @@ export function createSettingsHandlers(
         revenuecatConnected,
         claudeEnabled: current.claudeEnabled,
         codexEnabled: current.codexEnabled,
+        ...preserveOptionalUsageFlags(current),
       };
       await saveSettingsState(deps.stateDir, next);
       deps.onSettingsChanged(next);
@@ -163,15 +192,11 @@ export function createSettingsHandlers(
 
       const current = deps.getSettings();
 
-      if (parsed.target === 'claude' || parsed.target === 'codex') {
-        const next: SettingsState = {
-          ...current,
-          claudeEnabled: parsed.target === 'claude' ? false : current.claudeEnabled,
-          codexEnabled: parsed.target === 'codex' ? false : current.codexEnabled,
-        };
+      if (USAGE_SOURCE_IDS.includes(parsed.target as UsageSourceId)) {
+        const next = setUsageEnabled(current, parsed.target as UsageSourceId, false);
         await saveSettingsState(deps.stateDir, next);
         deps.onSettingsChanged(next);
-        deps.onUsageEnabledChanged({ claudeEnabled: next.claudeEnabled, codexEnabled: next.codexEnabled });
+        deps.onUsageEnabledChanged(next);
         return { ok: true, ...usagePayload(deps.getUsageSources()) };
       }
 
@@ -198,23 +223,11 @@ export function createSettingsHandlers(
         revenuecatConnected,
         claudeEnabled: current.claudeEnabled,
         codexEnabled: current.codexEnabled,
+        ...preserveOptionalUsageFlags(current),
       };
       await saveSettingsState(deps.stateDir, next);
       deps.onSettingsChanged(next);
       return { ok: true };
-    },
-
-    // The reset orchestration itself (persist onboarding, hatch send, XP
-    // engine reset) lives with the dep's caller in main.ts — this handler
-    // only guards the sender and maps success/failure onto the result.
-    async resetProgress(event) {
-      if (!isAuthorized(event)) return { ok: false, error: 'unauthorized' };
-      try {
-        await deps.onProgressReset();
-        return { ok: true };
-      } catch {
-        return { ok: false, error: 'reset failed' };
-      }
     },
 
     forceWork(event) {
@@ -229,20 +242,16 @@ export function createSettingsHandlers(
       if (isValidationError(parsed)) return { ok: false, error: parsed.error };
 
       const current = deps.getSettings();
-      const next: SettingsState = {
-        ...current,
-        claudeEnabled: parsed.target === 'claude' ? true : current.claudeEnabled,
-        codexEnabled: parsed.target === 'codex' ? true : current.codexEnabled,
-      };
+      const next = setUsageEnabled(current, parsed.target, true);
       await saveSettingsState(deps.stateDir, next);
       deps.onSettingsChanged(next);
-      deps.onUsageEnabledChanged({ claudeEnabled: next.claudeEnabled, codexEnabled: next.codexEnabled });
+      deps.onUsageEnabledChanged(next);
       const usage = deps.getUsageSources();
-      const source = parsed.target === 'claude' ? usage.claude : usage.codex;
+      const source = usage[parsed.target];
       return {
         ok: true,
         target: parsed.target,
-        connected: source.connected,
+        connected: source?.connected ?? false,
         ...usagePayload(usage),
       };
     },
@@ -257,7 +266,6 @@ function registerHandlers(deps: SettingsWindowDeps): void {
   ipcMain.handle(SETTINGS_READ_STATUS_CHANNEL, (event) => handlers.readStatus(event));
   ipcMain.handle(SETTINGS_SAVE_CHANNEL, (event, payload: unknown) => handlers.save(event, payload));
   ipcMain.handle(SETTINGS_DISCONNECT_CHANNEL, (event, payload: unknown) => handlers.disconnect(event, payload));
-  ipcMain.handle(SETTINGS_RESET_PROGRESS_CHANNEL, (event) => handlers.resetProgress(event));
   ipcMain.handle(SETTINGS_CONNECT_USAGE_CHANNEL, (event, payload: unknown) => handlers.connectUsage(event, payload));
   ipcMain.handle(SETTINGS_FORCE_WORK_CHANNEL, (event) => handlers.forceWork(event));
 }
