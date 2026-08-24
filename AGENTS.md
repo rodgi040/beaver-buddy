@@ -55,3 +55,45 @@ https://cloud.comfy.org/mcp`, then `/mcp` → Authenticate.
   propose alternatives with the existing stack, and wait for approval.
 - This applies to all agents (Codex, Kimi Code, etc.) and all subagents.
   No exceptions.
+
+## Cursor Cloud specific instructions
+
+Beaver Buddy is a self-contained hardened Electron app — **no backend, database,
+or external service** is needed to build, test, or run it. Standard commands live
+in `package.json` / `README.md` (`npm run typecheck`, `npm run lint`, `npm test`,
+`npm run build`, `npm start`); reference those rather than reinventing them.
+
+Non-obvious gotchas for the cloud VM (dependencies are already installed by the
+startup update script — do not reinstall unless something is broken):
+
+- **Node 24 is required** (`engines: 24.x`). The VM's default runtime
+  (`/exec-daemon/node`) is Node 22 and wins on `PATH`, so `~/.bashrc` prepends
+  nvm's Node 24 — new login shells already run Node 24 (`node -v` → v24.x). If a
+  shell ever shows Node 22, run `nvm use 24` (installed via nvm).
+- **Electron's binary is fetched separately.** npm 11's allow-scripts default
+  blocks Electron's `postinstall`, so `npm ci` alone leaves
+  `node_modules/electron/dist` empty. The update script fixes this by running
+  `node node_modules/electron/install.js`; if you re-run `npm ci` by hand, run
+  that install script afterward or `electron .` will fail.
+- **Running the GUI headlessly:** start a virtual display and launch Electron with
+  `--no-sandbox` (non-root container):
+  `Xvfb :99 -screen 0 1280x800x24 &` then
+  `DISPLAY=:99 ./node_modules/electron/dist/electron . --no-sandbox`.
+  The `dbus` / GPU `command_buffer` errors on stderr are harmless in this VM.
+- **Scriptable QA flags** (in `src/main/flags.ts`, shipped intentionally):
+  `--smoke` prints a one-line JSON structural check then exits;
+  `--reset-hatch` replays the first-run hatch; `--inject-xp=N` accrues N XP once
+  at launch (stage anchors in `src/main/xp/curve.ts`: teen at 1500 XP, adult at
+  3100); `--quip <trigger>` fires a named quip; `--remote-debugging-port=<p>`
+  enables CDP so `scripts/cdp-screenshot.mjs <p> <out.png> [delayMs] --target=beaver`
+  can screenshot the renderer.
+- **Capturing the overlay:** the window is transparent/click-through. CDP capture
+  (above) grabs exactly what the renderer paints; `ffmpeg -f x11grab -i :99` also
+  works and composites the beaver over the black root even without a compositor.
+- Persisted app state lives in `~/.config/beaver-buddy/`
+  (`onboarding-state.json`, `xp-state.json`). Delete `xp-state.json` to reset the
+  pet to baby; delete `onboarding-state.json` (or use `--reset-hatch`) to replay
+  the hatch.
+- Windows packaging (`electron-builder --win`) and the Windows/HiDPI visual
+  design gate cannot run on this Linux VM — the build/typecheck/lint/test loop is
+  fully cross-platform and does run here.
