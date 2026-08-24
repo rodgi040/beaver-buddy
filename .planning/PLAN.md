@@ -1,106 +1,154 @@
-# Plan — Umstieg Fork → Direktarbeit auf ai-beavers/beaver-buddy
+# PLAN — pi-agent Token-Counter Fix
 
-> **Status 2026-07-22 (nach Ausführung Teil 1):**
-> - ✅ Schritt 1: Branch `docs/animation-authoring` auf ai-beavers gepusht, **PR #41** offen
-> - ✅ Schritt 2.0: Berechtigung geklärt — rodgi040 + jurij haben **`maintain`**;
->   Branch Protection erzwingt Review (REVIEW_REQUIRED), Auto-Merge ist repo-weit
->   deaktiviert, `--admin`-Bypass nicht möglich. Vlady = GitHub-Login **`Gw3i`**.
-> - ✅ Reviews angefragt: PR #40 + PR #41 → Reviewer **Gw3i** + **jurij**
-> - ⏸ **Blockiert:** Schritte 2 (Merge) bis 5 warten auf Approval von Gw3i/jurij.
->   Nach Approval kann rodgi040 (maintain) selbst mergen: erst #40, dann #41,
->   danach Schritte 3–6 ausführen.
->
-> **Update 2026-07-22 (Branch-Cleanup):** 15 bereits gemergte Upstream-Branches
-> (BL-1–BL-12, BL-11-fix-*, build-loop) mit Archiv-Tags (`archive/bl-item/BL-N`)
-> am Branch-Tip versehen und gelöscht; Tags `v0.1.0` + `docs/animation-authoring`
-> zu upstream gepusht. PR #38 (Dependabot) von rodgi040 approved — Merge trotzdem
-> BLOCKED: **Org-Level-Ruleset** verlangt Owner/Admin-Approval (nicht einsehbar ohne
-> admin:org-Scope). Verbleibende offene Branches = PRs #38–#41 → warten auf **Gw3i**.
+> Datum: 2026-07-23 · Kontext: Aus NOTE.md Task „pi-agent token counter zeigt falsche Werte"
+> & STATE.md Next-Step ② · Debug-Session für den generischen Parser, der pi-Sessions nicht korrekt parst.
 
-> Ziel: Künftig Branches direkt auf `ai-beavers/beaver-buddy` (upstream) von `main`
-> erstellen und PRs dort öffnen — der Fork `rodgi040/beaver-buddy` wird nicht mehr
-> bearbeitet. Der Fork wird **nicht gelöscht/geschossen**, nur entkoppelt.
+---
 
-## Ausgangslage (geprüft 2026-07-22)
+## Root-Cause-Analyse
 
-- **Push-Zugang zu upstream ist vorhanden:** `rodgi040` hat den Branch
-  `chore/zyklus1-planning` direkt auf `ai-beavers/beaver-buddy` gepusht (PR #40).
-- **Lokaler `main` = `upstream/main` + 18 Commits**, davon:
-  - 17 Commits stecken in **PR #40** (`chore/zyklus1-planning` @ `436ad67`,
-    CI grün, Status REVIEW_REQUIRED) — bereits auf upstream.
-  - **1 Commit (`1c86e57`, Merge „animation-authoring-docs") existiert nur auf dem Fork.**
-- Tag `docs/animation-authoring` → `1c86e57`, nur auf dem Fork gepusht.
-- `CONTRIBUTING.md` dokumentiert bereits den Upstream-Workflow
-  (clone ai-beavers, branch from main, PR) — **keine Doku-Änderung nötig**.
-- Offene upstream-PRs: #40 (Review), #38/#39 (Dependabot).
+Pi speichert Sitzungsdaten in `~/.pi/agent/sessions/{project}/...jsonl`. Jede Zeile ist ein JSON-Objekt.
+Assistant-Messages enthalten usage-Daten VERSCHACHTELT unter `message.usage` und das Model unter
+`message.model`:
 
-## Schritt 1 — Verbleibenden Commit zu upstream bringen
-
-- Branch `docs/animation-authoring` von `1c86e57` pushen:
-  `git push upstream 1c86e57:refs/heads/docs/animation-authoring`
-- PR gegen `ai-beavers/main` öffnen (`gh pr create --repo ai-beavers/beaver-buddy`).
-- *Verworfene Alternative:* Commit in PR #40 aufnehmen — PR ist in Review,
-  soll nicht nachträglich aufgebläht werden.
-
-## Schritt 2 — Offene PRs abschließen (Reihenfolge)
-
-0. **Merge-Berechtigung vorab klären (unsicher — früher durfte evtl. nur der Admin mergen):**
-   - `gh api repos/ai-beavers/beaver-buddy/collaborators/rodgi040/permission --jq .permission`
-     → `admin`/`maintain`/`write`?
-   - Zusätzlich kann **Branch Protection** auf `main` unabhängig von der Rolle
-     Reviews erzwingen (PR #40 zeigt bereits REVIEW_REQUIRED).
-   - **Fallback:** Wenn Rodgi nicht mergen darf, geht Schritt 1 (Branch pushen +
-     PR öffnen) trotzdem — das Mergen übernimmt dann der Admin (letzter
-     upstream/main-Commit stammt von Vlady → er ist der wahrscheinliche
-     Ansprechpartner). Remote-Umbau (Schritt 3/4) erst NACH dem Admin-Merge.
-1. PR #40 mergen, sobald Review durch (selbst oder durch Admin, siehe 0).
-2. PR aus Schritt 1 mergen (selbst oder durch Admin).
-3. Optional: Dependabot-PRs #38/#39 gleich mitnehmen (gleiche Berechtigungsfrage).
-
-## Schritt 3 — Remotes umbauen (Fork entkoppeln)
-
-```bash
-git remote rename origin fork        # Fork bleibt als Backup-Remote erhalten
-git remote rename upstream origin    # ai-beavers wird der Haupt-Remote
-git fetch origin
-git branch -u origin/main main       # main trackt künftig ai-beavers/main
+```json
+{"type":"message","id":"e543b73e","timestamp":"2026-07-23T17:44:17.902Z","message":{
+  "role":"assistant",
+  "model":"deepseek-v4-pro",
+  "usage":{"input":7216,"output":89,"cacheRead":0,"cacheWrite":0,"reasoning":19,"totalTokens":7305}
+}}
 ```
 
-## Schritt 4 — Lokalen main synchronisieren
+Der generische Parser (`generic-parser.ts`) erwartet diese Felder jedoch auf TOP-LEVEL:
 
-- `git merge --ff-only origin/main` — funktioniert, weil nach Schritt 2 alle
-  lokalen Commits in `origin/main` enthalten sind (kein Rewrite nötig).
-- Tag `docs/animation-authoring` zu origin pushen (`git push origin docs/animation-authoring`),
-  damit er im Haupt-Repo erhalten bleibt.
+| Feld | Parser erwartet (top-level) | Pi liefert (nested) |
+|---|---|---|
+| `usage` | `record.usage` | `record.message.usage` |
+| `model` | `record.model` / `record.modelName` | `record.message.model` |
+| `cacheRead` (Feldname) | `cacheReadTokens` (u.a.) | `cacheRead` |
+| `cacheWrite` (Feldname) | `cacheCreationTokens` (u.a.) | `cacheWrite` |
 
-## Schritt 5 — Fork stilllegen
+**Folge:** `findUsageObject()` findet weder usage-Objekt noch model → `parseJsonObject()` returned `[]`
+für jede pi-Assistant-Message → **0 Tokens gezählt.** Damit erklärt sich der Bug vollständig.
 
-- Auf GitHub: `rodgi040/beaver-buddy` → Settings → **Archive this repository**
-  (read-only, nichts geht verloren, alte PR-Links bleiben gültig).
-- *Alternativ:* Fork unangetastet lassen, nur nicht mehr pushen. Löschen ist
-  möglich (alle fork-basierten PRs sind gemerged), aber nicht empfohlen.
+Zusätzlich nutzt Pi das Feld `reasoning` (Reasoning-Tokens), das vom Parser nicht erfasst wird.
+Das ist ein sekundärer Datenverlust — die Haupt-Tokenzahlen (input/output/cache) fehlen komplett.
 
-## Schritt 6 — Verifizieren
+---
 
-- `git remote -v` → origin = ai-beavers, fork = rodgi040
-- `git status -sb` → `## main...origin/main`, sauber
-- Neuer Standard-Workflow:
-  `git checkout -b bl-item/<slug>/BL-<i>` von `origin/main` →
-  `git push -u origin <branch>` → `gh pr create` (landet automatisch auf ai-beavers)
+## Fix-Strategie
 
-## Offene Entscheidungen (Rodgi)
+### Schritt 1 — Generic-Parser erweitern (minimal-invasiv)
 
-- **PR #40:** selbst mergen (falls Rechte) oder auf Review warten?
-- **Merge-Recht allgemein:** unklar, ob nur der Admin mergen darf (früher wohl so).
-  Vorab per API prüfen + ggf. Admin (vermutlich Vlady) einspannen — siehe Schritt 2.0.
-- **Dependabot #38/#39:** jetzt mitmergen oder liegen lassen?
-- **Fork:** archivieren (Empfehlung) oder einfach liegen lassen?
+In `src/main/usage/generic-parser.ts`:
+
+**1a) `findUsageObject` — nested `message`-Fallback ergänzen:**
+
+```ts
+function findUsageObject(value: unknown): { readonly usage: NormalizedUsage | null; readonly model: string | undefined } {
+  if (!value || typeof value !== 'object') return { usage: null, model: undefined };
+  const record = value as Record<string, unknown>;
+  const message = record.message as Record<string, unknown> | undefined;
+
+  const model =
+    (typeof record.model === 'string' ? record.model : undefined) ??
+    (typeof record.modelName === 'string' ? record.modelName : undefined) ??
+    (typeof message?.model === 'string' ? message.model : undefined) ??
+    (typeof message?.modelName === 'string' ? message.modelName : undefined);
+
+  const usage =
+    normalizeUsage(record.usage) ??
+    normalizeUsage(record.token_usage) ??
+    normalizeUsage(record.tokenUsage) ??
+    normalizeUsage(message?.usage) ??
+    normalizeUsage(message?.token_usage) ??
+    normalizeUsage(message?.tokenUsage);
+
+  return { usage, model };
+}
+```
+
+- Top-Level hat Priorität (breaking-change-frei für Kimi, OpenCode)
+- `message.*` nur als Fallback — keine Doppel-Erfassung
+
+**1b) `normalizeUsage` — pi-Feldnamen ergänzen:**
+
+- In `cacheRead`-Keys: `'cacheRead'` hinzufügen
+- In `cacheCreation`-Keys: `'cacheWrite'` hinzufügen
+
+### Schritt 2 — Tests
+
+In `src/main/usage/generic-parser.test.ts`:
+
+- **Neuer Test: „parst pi-agent nested message.usage mit model in message"**
+  - JSONL-Zeile im Pi-Format (nested `message.usage`, `message.model`, Felder `input`/`output`/`cacheRead`/`cacheWrite`)
+  - Assert: `inputTokens: 7216, outputTokens: 89, cacheReadTokens: 0, cacheWriteTokens → cacheCreationTokens: 0, model: 'deepseek-v4-pro'`
+- **Neuer Test: „parst pi mit cacheRead > 0 korrekt ohne inputAlreadyFresh"**
+  - Zweite Zeile mit `input:1490, cacheRead:7296` → Assert `inputTokens: 1490` (nicht `1490 - 7296 = -5806` — `inputAlreadyFresh` ist hier `false`, weil kein `input_other`/`inputOther` im Pi-usage-Objekt)
+- **Bestehende Tests:** müssen weiter grün bleiben (Kimi, camelCase, modelName-Fallback)
+
+### Schritt 3 — Manueller Verifikationstest
+
+Nach Build + Start:
+- Settings → Pi Agent aktivieren → Beaver Status prüfen
+- `lastSeenByModel` sollte jetzt `deepseek-v4-pro` (oder ähnliche Pi-Modelle) mit Token-Zahlen enthalten
+- XP sollte nach einem Refresh mit Pi-Tokens steigen (wo vorher 0 war)
+
+### Schritt 4 — Reason-Tokens (optional, als Note)
+
+Pi's `reasoning`-Feld wird aktuell nicht erfasst. Da `input` bei Pi bereits die reinen Input-Tokens
+ohne Cache enthält und `totalTokens` = `input + output + cacheRead`, sind Reasoning-Tokens in
+`input` enthalten und werden indirekt mitgezählt. Ein separates Reasoning-Feld im `UsageEntry` wäre
+späteres Enhancement — jetzt reicht die korrekte Basis-Erfassung.
+
+---
+
+## Out of Scope
+
+- Reasoning-Tokens als separates Feld im UsageEntry (späteres Enhancement)
+- Dedizierter pi-parser.ts (over-engineered für diesen Fix — generischer Parser reicht)
+- Token-Cursor im Profil / 24h-Start-Konzept (eigene Aufgabe)
+- Settings-UI-Rework (Wave F2, wartet auf Owner-Transkript)
+
+## Akzeptanzkriterien
+
+- `parseGenericUsageFile` returned non-empty `UsageEntry[]` für pi-Session-JSONL-Dateien
+- `model` ist korrekt gesetzt (z.B. `"deepseek-v4-pro"`)
+- `inputTokens` / `outputTokens` / `cacheReadTokens` / `cacheCreationTokens` korrekt gemappt
+- Bestehende Tests für Kimi/OpenCode/camelCase brechen nicht
+- `typecheck` + `lint` + `test` grün
+- Manuell: Pi-Tokens erscheinen im Beaver-Status und XP steigt
 
 ## Risiken
 
-- Kein Force-Push, kein History-Rewrite nötig — alle Schritte sind additiv.
-- **Berechtigungsrisiko:** Falls Rodgi keine Merge-Berechtigung hat, hängt der
-  Umstieg am Admin-Review von PR #40 (+ dem neuen Docs-PR). Schritt 1 ist davon
-  nicht blockiert; Schritte 3–5 erst nach erfolgtem Admin-Merge ausführen.
-- Einzige Fehlerquelle: Schritt 3/4 vor dem Merge der PRs ausführen →
-  `main` wäre dann ahead von `origin/main`. Daher strikte Reihenfolge einhalten.
+1. **OpenCode-Format unbekannt:** Falls OpenCode ebenfalls ein `message`-Wrapper nutzt, könnte
+   der `message.*`-Fallback unbeabsichtigt greifen. Da aber Top-Level vorrang hat (`??`-Kette),
+   wird existierendes Verhalten nicht verändert — nur Fälle, die vorher `null` returned haben,
+   bekommen eine zweite Chance. Sicher.
+2. **Pi `input` Semantik:** Pi's `input`-Feld enthält NUR frische Input-Tokens (ohne Cache).
+   Das ist korrekt für `inputAlreadyFresh = false` → `input - cacheRead` würde doppelt abziehen.
+   Aktuell ist `inputAlreadyFresh` false (kein `input_other`/`inputOther`), also `inputTokens = input - cacheRead`
+   → `inputTokens = 7216 - 0 = 7216` ✅. ABER Fall mit cacheRead:
+   `inputTokens = 1490 - 7296 = -5806` ❌. 
+   **Lösung:** Pi-Nutzungsobjekte haben NICHT `input_other`/`inputOther`, also ist `inputAlreadyFresh`
+   IMMER false. CacheRead wird via `Math.min(cacheRead, input)` gekappt. Bei Pi wäre das
+   `Math.min(7296, 1490) = 1490` — das ist falsch, weil Pi's `input` bereits netto ist.
+   
+   **Korrektur:** Für Pi müsste `inputAlreadyFresh = true` sein. Das erkennen wir daran,
+   dass das usage-Objekt das Feld `totalTokens` enthält (Pi-spezifisch) oder dass es kein
+   `input_other`/`inputOther` aber dafür `cacheRead`/`cacheWrite` (nicht die langen Varianten) hat.
+   
+   **Einfachste Lösung:** `inputAlreadyFresh` auch auf `true` setzen, wenn das usage-Objekt
+   die kurzen Feldnamen `cacheRead` oder `cacheWrite` enthält (Pi-Indikator).
+   
+   ODER noch einfacher: `inputAlreadyFresh` generell auf `true` setzen, wenn
+   `input` verwendet wird (wie Pi es tut), denn `input` ist ein generischer Name und könnte
+   je nach Quelle Netto- oder Brutto-Input sein. Das ist riskant für andere Quellen.
+   
+   **Sicherste Lösung:** Pi-Indikator: `'cacheRead' in record || 'cacheWrite' in record` → `inputAlreadyFresh = true`.
+   
+   Das implementieren wir in `normalizeUsage`.
+
+3. **Felder-Priorität:** `record.message?.usage` hat niedrigste Priorität — falls Kimi oder OpenCode
+   jemals ein `message`-Wrapper-Objekt OHNE top-level usage bekommen, würden deren Werte plötzlich
+   geparst. Unwahrscheinlich und selbst dann korrekt (besser als 0).
